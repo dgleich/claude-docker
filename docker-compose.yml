@@ -1,0 +1,41 @@
+version: "3.8"
+
+# Claude Code Docker Environment
+# Prefer using claude-docker.sh directly; this compose file is for reference
+# or for running one-off commands.
+#
+# Usage:
+#   WORK_DIR=/your/project docker compose run --rm claude
+#   WORK_DIR=/your/project docker compose run --rm claude bash
+
+services:
+  claude:
+    build:
+      context: .
+      dockerfile: Dockerfile
+      args:
+        USER_UID: "1000"
+        USER_GID: "1000"
+    image: claude-code:latest
+    hostname: claude-docker
+
+    volumes:
+      # Project directory — set WORK_DIR before running
+      - "${WORK_DIR:-.}:/work"
+      # Claude login tokens and config
+      - "./data/claude-config:/home/claude/.claude"
+      - "./data/claude.json:/home/claude/.claude.json"
+      # Julia depot
+      - claude-code-julia:/home/claude/.julia
+      # Host git config
+      - "${HOME}/.gitconfig:/home/claude/.gitconfig:ro"
+      # SSH keys (uncomment if needed)
+      # - "${HOME}/.ssh:/home/claude/.ssh:ro"
+
+    working_dir: /work
+    stdin_open: true
+    tty: true
+
+volumes:
+  claude-code-julia:
+    name: claude-code-julia

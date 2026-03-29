@@ -1,0 +1,52 @@
+# Claude Code Isolated Docker Environment
+# Base: Debian slim (NOT Alpine — Claude Code has musl/glibc issues on Alpine)
+FROM node:20-slim
+
+ARG USERNAME=claude
+ARG USER_UID=1000
+ARG USER_GID=1000
+
+# ── System packages ───────────────────────────────────────────────────────────
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    git \
+    curl \
+    wget \
+    ca-certificates \
+    bash \
+    sudo \
+    python3 \
+    build-essential \
+    procps \
+    less \
+    vim \
+    jq \
+    && rm -rf /var/lib/apt/lists/*
+
+# ── Non-root user ─────────────────────────────────────────────────────────────
+RUN userdel -r node 2>/dev/null; \
+    groupadd --force --gid $USER_GID $USERNAME \
+    && useradd --uid $USER_UID --gid $USER_GID -m $USERNAME \
+    && echo "$USERNAME ALL=(root) NOPASSWD:ALL" > /etc/sudoers.d/$USERNAME \
+    && chmod 0440 /etc/sudoers.d/$USERNAME
+
+# ── uv (installed as root so it's on PATH for all users) ─────────────────────
+RUN curl -LsSf https://astral.sh/uv/install.sh | UV_INSTALL_DIR=/usr/local/bin sh
+
+# ── Directories ───────────────────────────────────────────────────────────────
+RUN mkdir -p /work && chown $USERNAME:$USERNAME /work
+
+USER $USERNAME
+WORKDIR /work
+
+# ── Claude Code (native binary) ──────────────────────────────────────────────
+RUN curl -fsSL https://claude.ai/install.sh | bash
+ENV PATH="/home/$USERNAME/.local/bin:${PATH}"
+
+# ── Juliaup + latest Julia ────────────────────────────────────────────────────
+RUN curl -fsSL https://install.julialang.org | sh -s -- -y
+ENV PATH="/home/$USERNAME/.juliaup/bin:${PATH}"
+
+# ── Global Claude instructions ───────────────────────────────────────────────
+COPY --chown=$USERNAME:$USERNAME CLAUDE.md /home/$USERNAME/CLAUDE.md
+
+CMD ["claude"]
