@@ -28,6 +28,7 @@
 # ENVIRONMENT
 #   CLAUDE_RESEARCH_BASE   Override base dir (default: ~/Dropbox/research)
 #   CLAUDE_EXTRA_MOUNTS    Extra volume mounts: "/host/a:/cont/a /host/b:/cont/b"
+#   COLIMA_PROFILE         Colima profile to use on macOS (default: claude)
 
 set -euo pipefail
 
@@ -36,6 +37,8 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 DATA_DIR="${SCRIPT_DIR}/data"
 IMAGE_NAME="claude-code:latest"
 RESEARCH_BASE="${CLAUDE_RESEARCH_BASE:-${HOME}/Dropbox/research}"
+COLIMA_PROFILE="${COLIMA_PROFILE:-claude}"
+IS_MACOS=$([[ "$(uname -s)" == "Darwin" ]] && echo true || echo false)
 
 # ── Colors ────────────────────────────────────────────────────────────────────
 RED='\033[0;31m'; GREEN='\033[0;32m'; YELLOW='\033[1;33m'
@@ -71,6 +74,7 @@ OPTIONS
 ENVIRONMENT
   CLAUDE_RESEARCH_BASE    Base dir for sessions (default: ~/Dropbox/research)
   CLAUDE_EXTRA_MOUNTS     Extra mounts: "/host/path:/cont/path ..."
+  COLIMA_PROFILE          Colima profile on macOS (default: claude)
 
 EXAMPLES
   $(basename "$0") graph-coloring              # new or existing session today
@@ -83,17 +87,56 @@ EXAMPLES
 EOF
 }
 
+# ── Colima (macOS) ────────────────────────────────────────────────────────────
+ensure_colima() {
+    if ! command -v colima &>/dev/null; then
+        error "Colima not found. Install: brew install colima"
+        exit 1
+    fi
+
+    # Check if our profile is already running
+    if colima status "$COLIMA_PROFILE" &>/dev/null 2>&1; then
+        log "Colima profile '$COLIMA_PROFILE' is running."
+    else
+        log "Starting Colima profile '$COLIMA_PROFILE'..."
+        colima start "$COLIMA_PROFILE" \
+            --cpu 4 --memory 32 --disk 128 \
+            --arch aarch64 \
+            --vm-type vz --mount-type virtiofs
+    fi
+
+    # Ensure docker context points to this profile
+    local ctx="colima-${COLIMA_PROFILE}"
+    if ! docker context inspect "$ctx" &>/dev/null 2>&1; then
+        error "Docker context '$ctx' not found after starting Colima."
+        exit 1
+    fi
+    docker context use "$ctx" >/dev/null 2>&1
+}
+
 # ── Prereq checks ─────────────────────────────────────────────────────────────
 check_prerequisites() {
     if ! command -v docker &>/dev/null; then
         error "Docker not found. Install: curl -fsSL https://get.docker.com | sh"
         exit 1
     fi
+
     if ! docker info &>/dev/null 2>&1; then
-        error "Docker daemon not running, or no permission."
-        echo "  Try: sudo usermod -aG docker \$USER  (then re-login)"
+        if [[ "$IS_MACOS" == true ]]; then
+            ensure_colima
+        else
+            error "Docker daemon not running, or no permission."
+            echo "  Try: sudo usermod -aG docker \$USER  (then re-login)"
+            exit 1
+        fi
+    fi
+
+    # Verify docker is now working
+    if ! docker info &>/dev/null 2>&1; then
+        error "Docker still not reachable after setup."
         exit 1
     fi
+
     # Ensure local data directory exists for auth persistence
     mkdir -p "${DATA_DIR}/claude-config"
     # claude.json must be a file, not a directory — create if missing
@@ -107,7 +150,7 @@ build_image() {
     local extra=()
     [[ "$NO_CACHE" == true ]] && extra+=("--no-cache")
     log "Building image: $IMAGE_NAME  (this takes a couple of minutes the first time)"
-    docker build "${extra[@]}" \
+    docker build ${extra[@]+"${extra[@]}"} \
         --build-arg USER_UID="$(id -u)" \
         --build-arg USER_GID="$(id -g)" \
         -t "$IMAGE_NAME" \
@@ -147,8 +190,8 @@ find_existing_session() {
 resolve_work_dir() {
     local arg="${1:-}"
 
-    # Empty or --cwd → current directory
-    if [[ -z "$arg" || "$arg" == "--cwd" ]]; then
+    # Empty, --cwd, or "." → current directory
+    if [[ -z "$arg" || "$arg" == "--cwd" || "$arg" == "." ]]; then
         WORK_DIR="$(pwd)"
         return
     fi
@@ -182,7 +225,7 @@ resolve_work_dir() {
         warn "No session for today with tag '$arg'."
         echo -e "  Found existing: ${CYAN}${found}${NC}"
         read -rp "  Open that instead? [Y/n] " answer
-        case "${answer,,}" in
+        case "$(echo "$answer" | tr '[:upper:]' '[:lower:]')" in
             ""|y|yes)
                 WORK_DIR="$found"
                 log "Opening: $WORK_DIR"
@@ -235,6 +278,34 @@ check_login() {
     fi
 }
 
+# ── SSH setup ─────────────────────────────────────────────────────────────────
+setup_ssh() {
+    local ssh_dir="${DATA_DIR}/ssh"
+    mkdir -p "$ssh_dir"
+
+    # Generate a container-specific key if none exists
+    if [[ ! -f "$ssh_dir/id_ed25519" ]]; then
+        log "Generating SSH key for container use..."
+        ssh-keygen -t ed25519 -f "$ssh_dir/id_ed25519" -N "" -C "claude-docker" >/dev/null 2>&1
+        echo ""
+        warn "New SSH key generated. Add it to GitHub:"
+        echo -e "  ${CYAN}$(cat "$ssh_dir/id_ed25519.pub")${NC}"
+        echo ""
+        echo "  → https://github.com/settings/ssh/new"
+        echo ""
+        read -rp "  Press Enter once added (or Ctrl-C to abort)... "
+    fi
+
+    # Copy known_hosts and filtered config from host
+    [[ -f "${HOME}/.ssh/known_hosts" ]] && cp "${HOME}/.ssh/known_hosts" "$ssh_dir/known_hosts" 2>/dev/null || true
+    if [[ -f "${HOME}/.ssh/config" ]]; then
+        grep -iv 'UseKeychain\|AddKeysToAgent' "${HOME}/.ssh/config" > "$ssh_dir/config" 2>/dev/null || true
+    fi
+
+    chmod 700 "$ssh_dir"
+    chmod 600 "$ssh_dir/id_ed25519" 2>/dev/null || true
+}
+
 # ── Run container ─────────────────────────────────────────────────────────────
 run_container() {
     local work_dir="$1"
@@ -258,9 +329,9 @@ run_container() {
     [[ -f "${HOME}/.gitconfig" ]] && \
         docker_args+=("--volume" "${HOME}/.gitconfig:/home/claude/.gitconfig:ro")
 
-    # SSH keys (for git over SSH)
-    [[ -d "${HOME}/.ssh" ]] && \
-        docker_args+=("--volume" "${HOME}/.ssh:/home/claude/.ssh:ro")
+    # SSH config for the container
+    setup_ssh
+    docker_args+=("--volume" "${DATA_DIR}/ssh:/home/claude/.ssh")
 
     # Extra mounts from environment variable
     if [[ -n "${CLAUDE_EXTRA_MOUNTS:-}" ]]; then
