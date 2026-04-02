@@ -6,7 +6,7 @@
 # USAGE
 #   claude-docker.sh                     # open current directory
 #   claude-docker.sh --cwd               # same (explicit)
-#   claude-docker.sh my-project          # create/open ~/Dropbox/research/YYYY/MM-DD-my-project
+#   claude-docker.sh my-project          # create/open ~/claude-research/YYYY/MM-DD-my-project
 #   claude-docker.sh 2024/01-15-foo      # reconnect to existing dated folder
 #   claude-docker.sh --list              # list all research session folders
 #   claude-docker.sh --rebuild           # rebuild the Docker image
@@ -26,7 +26,7 @@
 #   --help                 Show this message
 #
 # ENVIRONMENT
-#   CLAUDE_RESEARCH_BASE   Override base dir (default: ~/Dropbox/research)
+#   CLAUDE_RESEARCH_BASE   Override base dir (default: ~/claude-research)
 #   CLAUDE_EXTRA_MOUNTS    Extra volume mounts: "/host/a:/cont/a /host/b:/cont/b"
 #   COLIMA_PROFILE         Colima profile to use on macOS (default: claude)
 
@@ -36,7 +36,7 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 DATA_DIR="${SCRIPT_DIR}/data"
 IMAGE_NAME="claude-code:latest"
-RESEARCH_BASE="${CLAUDE_RESEARCH_BASE:-${HOME}/Dropbox/research}"
+RESEARCH_BASE="${CLAUDE_RESEARCH_BASE:-${HOME}/claude-research}"
 COLIMA_PROFILE="${COLIMA_PROFILE:-claude}"
 IS_MACOS=$([[ "$(uname -s)" == "Darwin" ]] && echo true || echo false)
 
@@ -72,7 +72,7 @@ OPTIONS
   --help                  Show this help
 
 ENVIRONMENT
-  CLAUDE_RESEARCH_BASE    Base dir for sessions (default: ~/Dropbox/research)
+  CLAUDE_RESEARCH_BASE    Base dir for sessions (default: ~/claude-research)
   CLAUDE_EXTRA_MOUNTS     Extra mounts: "/host/path:/cont/path ..."
   COLIMA_PROFILE          Colima profile on macOS (default: claude)
 

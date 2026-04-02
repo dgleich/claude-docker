@@ -1,8 +1,8 @@
 # Claude Code — Docker Environment
 
-Run Claude Code in an isolated Docker container on Ubuntu 22+.
-Sessions are organized as dated folders under `~/Dropbox/research/`.
-Uses Claude login tokens (no API key required).
+Run Claude Code in an isolated Docker container.
+Sessions are organized as dated folders under a configurable base directory
+(default: `~/claude-research/`). Uses Claude login tokens (no API key required).
 
 ## Prerequisites
 
@@ -33,7 +33,7 @@ source ~/.bashrc
 
 ```bash
 # New session today with tag "graph-algorithms"
-# Creates ~/Dropbox/research/2025/03-24-graph-algorithms/
+# Creates ~/claude-research/2025/03-24-graph-algorithms/
 claude-docker.sh graph-algorithms
 
 # Open current directory
@@ -68,7 +68,7 @@ claude-docker.sh --rebuild --no-cache
 ## Session directory layout
 
 ```
-~/Dropbox/research/
+~/claude-research/
 ├── 2025/
 │   ├── 03-24-graph-algorithms/   ← your project files live here
 │   ├── 03-20-matrix-bench/
@@ -78,8 +78,8 @@ claude-docker.sh --rebuild --no-cache
 ```
 
 Each session folder is just a regular directory — commit it, sync it with
-Dropbox, back it up however you like. The container has no state beyond
-what's in that folder (plus the Julia depot volume for installed packages).
+your cloud storage, back it up however you like. The container has no state
+beyond what's in that folder (plus the Julia depot volume for installed packages).
 
 ## Authentication
 
@@ -114,10 +114,10 @@ export CLAUDE_EXTRA_MOUNTS="/data/graphs:/data/graphs /home/me/libs:/libs:ro"
 claude-docker.sh my-project
 ```
 
-Or override the research base directory:
+Override the session base directory:
 
 ```bash
-export CLAUDE_RESEARCH_BASE="/mnt/nas/research"
+export CLAUDE_RESEARCH_BASE="~/Dropbox/research"
 claude-docker.sh my-project
 ```
 
@@ -127,7 +127,7 @@ Add these exports to `~/.bashrc` to make them permanent.
 
 | What | How |
 |------|-----|
-| Your code/notes | In the dated folder on the host (Dropbox-synced) |
+| Your code/notes | In the dated folder on the host |
 | Julia packages | `claude-code-julia` Docker volume |
 | Claude auth tokens | `data/claude-config/` (next to script) |
 | Everything else | Ephemeral — gone when container exits |
