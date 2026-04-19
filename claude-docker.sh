@@ -30,6 +30,13 @@
 #   CLAUDE_EXTRA_MOUNTS    Extra volume mounts: "/host/a:/cont/a /host/b:/cont/b"
 #   CLAUDE_GPU             Force GPU mode: "auto" (default), "all", "none", or device id
 #   COLIMA_PROFILE         Colima profile to use on macOS (default: claude)
+#   EXTRA_APT_PACKAGES     Extra apt packages baked into the image at build time
+#
+# LOCAL CONFIG
+#   claude-docker.local.conf  (gitignored, sourced if present) — shell file that
+#   may set any of the env vars above, e.g.:
+#     CLAUDE_EXTRA_MOUNTS="$HOME/datasets:/data"
+#     EXTRA_APT_PACKAGES="tmux ripgrep"
 
 set -euo pipefail
 
@@ -37,6 +44,15 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 DATA_DIR="${SCRIPT_DIR}/data"
 IMAGE_NAME="claude-code:latest"
+
+# Local overrides (gitignored). May set any of: CLAUDE_RESEARCH_BASE,
+# CLAUDE_EXTRA_MOUNTS, CLAUDE_GPU, COLIMA_PROFILE, EXTRA_APT_PACKAGES.
+LOCAL_CONF="${SCRIPT_DIR}/claude-docker.local.conf"
+if [[ -f "$LOCAL_CONF" ]]; then
+    # shellcheck disable=SC1090
+    source "$LOCAL_CONF"
+fi
+
 RESEARCH_BASE="${CLAUDE_RESEARCH_BASE:-${HOME}/claude-research}"
 COLIMA_PROFILE="${COLIMA_PROFILE:-claude}"
 IS_MACOS=$([[ "$(uname -s)" == "Darwin" ]] && echo true || echo false)
@@ -76,6 +92,11 @@ ENVIRONMENT
   CLAUDE_RESEARCH_BASE    Base dir for sessions (default: ~/claude-research)
   CLAUDE_EXTRA_MOUNTS     Extra mounts: "/host/path:/cont/path ..."
   COLIMA_PROFILE          Colima profile on macOS (default: claude)
+  EXTRA_APT_PACKAGES      Extra apt packages baked into the image
+
+LOCAL CONFIG
+  claude-docker.local.conf (gitignored) is sourced if present and may
+  set any of the above variables.
 
 EXAMPLES
   $(basename "$0") graph-coloring              # new or existing session today
@@ -150,6 +171,8 @@ image_exists() { docker image inspect "$IMAGE_NAME" &>/dev/null; }
 build_image() {
     local extra=()
     [[ "$NO_CACHE" == true ]] && extra+=("--no-cache")
+    [[ -n "${EXTRA_APT_PACKAGES:-}" ]] && \
+        extra+=("--build-arg" "EXTRA_APT_PACKAGES=${EXTRA_APT_PACKAGES}")
     log "Building image: $IMAGE_NAME  (this takes a couple of minutes the first time)"
     docker build ${extra[@]+"${extra[@]}"} \
         --build-arg USER_UID="$(id -u)" \
