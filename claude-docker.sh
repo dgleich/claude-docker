@@ -28,6 +28,7 @@
 # ENVIRONMENT
 #   CLAUDE_RESEARCH_BASE   Override base dir (default: ~/claude-research)
 #   CLAUDE_EXTRA_MOUNTS    Extra volume mounts: "/host/a:/cont/a /host/b:/cont/b"
+#   CLAUDE_GPU             Force GPU mode: "auto" (default), "all", "none", or device id
 #   COLIMA_PROFILE         Colima profile to use on macOS (default: claude)
 
 set -euo pipefail
@@ -278,6 +279,30 @@ check_login() {
     fi
 }
 
+# ── GPU detection ─────────────────────────────────────────────────────────
+# Returns the --gpus flag value if an NVIDIA GPU is available, or empty string.
+detect_gpu() {
+    local gpu_setting="${CLAUDE_GPU:-auto}"
+
+    case "$gpu_setting" in
+        none)  echo ""; return ;;
+        auto)  ;; # fall through to detection
+        *)     echo "$gpu_setting"; return ;;  # "all" or specific device id
+    esac
+
+    # Auto-detect: check for nvidia-smi and the container runtime
+    if command -v nvidia-smi &>/dev/null && nvidia-smi &>/dev/null 2>&1; then
+        if docker info 2>/dev/null | grep -qi nvidia; then
+            echo "all"
+            return
+        else
+            warn "NVIDIA GPU detected but nvidia-container-toolkit not configured for Docker."
+            warn "Install it: https://docs.nvidia.com/datacenter/cloud-native/container-toolkit/install-guide.html"
+        fi
+    fi
+    echo ""
+}
+
 # ── SSH setup ─────────────────────────────────────────────────────────────────
 setup_ssh() {
     local ssh_dir="${DATA_DIR}/ssh"
@@ -332,6 +357,14 @@ run_container() {
     # SSH config for the container
     setup_ssh
     docker_args+=("--volume" "${DATA_DIR}/ssh:/home/claude/.ssh")
+
+    # GPU passthrough
+    local gpu
+    gpu="$(detect_gpu)"
+    if [[ -n "$gpu" ]]; then
+        docker_args+=("--gpus" "$gpu")
+        log "GPU       : --gpus $gpu"
+    fi
 
     # Extra mounts from environment variable
     if [[ -n "${CLAUDE_EXTRA_MOUNTS:-}" ]]; then
