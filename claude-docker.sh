@@ -358,10 +358,19 @@ setup_ssh() {
 run_container() {
     local work_dir="$1"
 
+    # Name the container after the session dir so --attach can find it.
+    # Slug: basename with non-alphanumerics collapsed to '-'; PID suffix
+    # avoids collisions when two sessions use the same dir name.
+    local slug
+    slug="$(basename "$work_dir" | tr -c 'a-zA-Z0-9' '-')"
+    slug="${slug%%-}"
+    local container_name="claude-${slug}-$$"
+
     local docker_args=(
         "--rm"
         "--interactive"
         "--tty"
+        "--name" "$container_name"
         "--hostname" "claude-docker"
         # The working directory for this session
         "--volume" "${work_dir}:/work"
@@ -414,6 +423,7 @@ run_container() {
     log "Session   : ${work_dir}"
     log "Mounted   : /work"
     log "Image     : ${IMAGE_NAME}"
+    log "Container : ${container_name}"
     echo ""
 
     docker run "${docker_args[@]}" "$IMAGE_NAME" bash -c "$inner_cmd"
