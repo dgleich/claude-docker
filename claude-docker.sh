@@ -386,9 +386,14 @@ run_container() {
     [[ -f "${HOME}/.gitconfig" ]] && \
         docker_args+=("--volume" "${HOME}/.gitconfig:/home/claude/.gitconfig:ro")
 
-    # SSH config for the container
-    setup_ssh
-    docker_args+=("--volume" "${DATA_DIR}/ssh:/home/claude/.ssh")
+    # SSH config for the container. In shell mode with no key yet, skip
+    # entirely so --shell never blocks on the interactive key-setup prompt.
+    if [[ "$DROP_TO_SHELL" == true && ! -f "${DATA_DIR}/ssh/id_ed25519" ]]; then
+        log "SSH       : skipped (no key yet; run without --shell to set up)"
+    else
+        setup_ssh
+        docker_args+=("--volume" "${DATA_DIR}/ssh:/home/claude/.ssh")
+    fi
 
     # GPU passthrough
     local gpu
@@ -475,7 +480,8 @@ main() {
         exit 0
     fi
 
-    check_login
+    # A plain shell doesn't need Claude credentials.
+    [[ "$DROP_TO_SHELL" == true ]] || check_login
 
     local WORK_DIR
     resolve_work_dir "${POSITIONAL}"
