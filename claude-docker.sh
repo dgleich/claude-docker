@@ -11,6 +11,7 @@
 #   claude-docker.sh --list              # list all research session folders
 #   claude-docker.sh --rebuild           # rebuild the Docker image
 #   claude-docker.sh --shell [TAG|--cwd] # bash instead of Claude
+#   claude-docker.sh --attach [PATTERN]  # shell into an already-running container
 #   claude-docker.sh --login             # authenticate Claude (persisted in volume)
 #   claude-docker.sh --skip-permissions my-project
 #
@@ -21,6 +22,7 @@
 #   --skip-permissions     Pass --dangerously-skip-permissions to Claude
 #   --continue             Pass --continue to Claude (resume last conversation)
 #   --shell                Drop to bash inside the container
+#   --attach               Exec a bash shell in a running claude-docker container
 #   --no-remote            Disable remote control (enabled by default)
 #   --list                 List existing research session folders
 #   --help                 Show this message
@@ -84,6 +86,7 @@ OPTIONS
   --skip-permissions      Pass --dangerously-skip-permissions to Claude
   --continue              Resume the last Claude conversation in that dir
   --shell                 Drop to bash instead of launching Claude
+  --attach [PATTERN]      Shell into a running container (picker if several)
   --login                 Run 'claude login' (token saved in data/ dir)
   --no-remote             Disable remote control (enabled by default)
   --help                  Show this help
@@ -106,6 +109,7 @@ EXAMPLES
   $(basename "$0") --list                      # show all sessions
   $(basename "$0") --skip-permissions graph-coloring
   $(basename "$0") --shell --cwd               # debug shell in current dir
+  $(basename "$0") --attach                    # shell into the running session
 EOF
 }
 
@@ -281,6 +285,60 @@ list_sessions() {
     [[ $count -eq 0 ]] && warn "No sessions found yet."
 }
 
+# ── Attach to a running container ────────────────────────────────────────────
+attach_session() {
+    local pattern="${1:-}"
+    [[ "$pattern" == "--cwd" ]] && pattern=""
+
+    # Union of name-based and image-based matches: the name filter survives
+    # image rebuilds; the ancestor filter catches unnamed pre-naming containers.
+    local containers
+    containers="$( { docker ps --filter "name=claude-" --format '{{.Names}}\t{{.Status}}';
+                     docker ps --filter "ancestor=${IMAGE_NAME}" --format '{{.Names}}\t{{.Status}}'; } \
+                   | sort -u )"
+
+    if [[ -n "$pattern" ]]; then
+        containers="$(printf '%s\n' "$containers" | grep -F "$pattern" || true)"
+    fi
+
+    if [[ -z "$containers" ]]; then
+        error "No running claude-docker containers${pattern:+ matching '$pattern'}."
+        echo "  Start a fresh shell instead:  $(basename "$0") --shell --cwd"
+        exit 1
+    fi
+
+    local names=()
+    while IFS= read -r line; do
+        [[ -n "$line" ]] && names+=("${line%%$'\t'*}")
+    done <<< "$containers"
+
+    local target
+    if [[ ${#names[@]} -eq 1 ]]; then
+        target="${names[0]}"
+    else
+        header "Running claude-docker containers"
+        local i=1
+        while IFS= read -r line; do
+            printf "  %d) %s\n" "$i" "$line"
+            (( i++ )) || true
+        done <<< "$containers"
+        echo ""
+        local choice
+        read -rp "  Attach to which? [1-${#names[@]}] " choice
+        if ! [[ "$choice" =~ ^[0-9]+$ ]] || (( choice < 1 || choice > ${#names[@]} )); then
+            read -rp "  Invalid choice. Attach to which? [1-${#names[@]}] " choice
+            if ! [[ "$choice" =~ ^[0-9]+$ ]] || (( choice < 1 || choice > ${#names[@]} )); then
+                error "Invalid selection."
+                exit 1
+            fi
+        fi
+        target="${names[$((choice - 1))]}"
+    fi
+
+    log "Attaching to: ${target}  (exiting the shell leaves it running)"
+    docker exec -it -w /work "$target" bash
+}
+
 # ── Login ─────────────────────────────────────────────────────────────────────
 run_login() {
     header "Claude Code Login"
@@ -441,6 +499,7 @@ main() {
     SKIP_PERMISSIONS=true
     CONTINUE_SESSION=false
     DROP_TO_SHELL=false
+    ATTACH=false
     DO_LOGIN=false
     REMOTE_CONTROL=true
     POSITIONAL=""
@@ -454,6 +513,7 @@ main() {
             --skip-permissions)  SKIP_PERMISSIONS=true; shift ;;
             --continue)          CONTINUE_SESSION=true; shift ;;
             --shell)             DROP_TO_SHELL=true; shift ;;
+            --attach)            ATTACH=true; shift ;;
             --login)             DO_LOGIN=true; shift ;;
             --no-remote)         REMOTE_CONTROL=false; shift ;;
             --cwd|--current-dir) POSITIONAL="--cwd"; shift ;;
@@ -470,6 +530,11 @@ main() {
     done
 
     check_prerequisites
+
+    if [[ "$ATTACH" == true ]]; then
+        attach_session "$POSITIONAL"
+        exit 0
+    fi
 
     if [[ "$REBUILD" == true ]] || ! image_exists; then
         build_image
