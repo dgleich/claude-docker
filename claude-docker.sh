@@ -32,6 +32,8 @@
 #   CLAUDE_EXTRA_MOUNTS    Extra volume mounts: "/host/a:/cont/a /host/b:/cont/b"
 #   CLAUDE_GPU             Force GPU mode: "auto" (default), "all", "none", or device id
 #   COLIMA_PROFILE         Colima profile to use on macOS (default: claude)
+#   COLIMA_MEMORY          Colima VM memory in GB (default: auto — 16 if host
+#                          has ≤24GB RAM, otherwise 32)
 #   EXTRA_APT_PACKAGES     Extra apt packages baked into the image at build time
 #
 # LOCAL CONFIG
@@ -95,6 +97,7 @@ ENVIRONMENT
   CLAUDE_RESEARCH_BASE    Base dir for sessions (default: ~/claude-research)
   CLAUDE_EXTRA_MOUNTS     Extra mounts: "/host/path:/cont/path ..."
   COLIMA_PROFILE          Colima profile on macOS (default: claude)
+  COLIMA_MEMORY           Colima VM memory in GB (default: auto by host RAM)
   EXTRA_APT_PACKAGES      Extra apt packages baked into the image
 
 LOCAL CONFIG
@@ -124,9 +127,22 @@ ensure_colima() {
     if colima status "$COLIMA_PROFILE" &>/dev/null 2>&1; then
         log "Colima profile '$COLIMA_PROFILE' is running."
     else
+        # Auto-size VM memory based on host RAM unless COLIMA_MEMORY is set.
+        # 24GB laptop → 16GB VM; larger hosts → 32GB VM.
+        local mem="${COLIMA_MEMORY:-}"
+        if [[ -z "$mem" ]]; then
+            local host_gb
+            host_gb=$(( $(sysctl -n hw.memsize) / 1024 / 1024 / 1024 ))
+            if (( host_gb <= 24 )); then
+                mem=16
+            else
+                mem=32
+            fi
+            log "Detected ${host_gb}GB host RAM; using ${mem}GB for Colima VM."
+        fi
         log "Starting Colima profile '$COLIMA_PROFILE'..."
         colima start "$COLIMA_PROFILE" \
-            --cpu 4 --memory 32 --disk 128 \
+            --cpu 4 --memory "$mem" --disk 128 \
             --arch aarch64 \
             --vm-type vz --mount-type virtiofs
     fi
