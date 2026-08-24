@@ -1,6 +1,7 @@
 # Claude Code Isolated Docker Environment
 # Base: Debian slim (NOT Alpine — Claude Code has musl/glibc issues on Alpine)
-FROM node:20-slim
+# Node 22: required by the @openai/codex CLI (Node ≥ 22).
+FROM node:22-slim
 
 ARG USERNAME=claude
 ARG USER_UID=1000
@@ -51,6 +52,11 @@ RUN userdel -r node 2>/dev/null; \
 
 # ── uv (installed as root so it's on PATH for all users) ─────────────────────
 RUN curl -LsSf https://astral.sh/uv/install.sh | UV_INSTALL_DIR=/usr/local/bin sh
+
+# ── OpenAI Codex CLI (installed as root → on PATH for all users) ─────────────
+# Pin with: --build-arg CODEX_VERSION=<version>
+ARG CODEX_VERSION=latest
+RUN npm install -g "@openai/codex@${CODEX_VERSION}"
 
 # ── Directories ───────────────────────────────────────────────────────────────
 RUN mkdir -p /work && chown $USERNAME:$USERNAME /work

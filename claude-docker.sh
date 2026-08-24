@@ -12,7 +12,9 @@
 #   claude-docker.sh --rebuild           # rebuild the Docker image
 #   claude-docker.sh --shell [TAG|--cwd] # bash instead of Claude
 #   claude-docker.sh --attach [PATTERN]  # shell into an already-running container
-#   claude-docker.sh --login             # authenticate Claude (persisted in volume)
+#   claude-docker.sh --agent codex TAG   # run OpenAI Codex instead of Claude
+#   claude-docker.sh --agent codex-muse  # run Codex backed by Meta Muse Spark
+#   claude-docker.sh --login             # authenticate the chosen agent (persisted)
 #   claude-docker.sh --skip-permissions my-project
 #
 # OPTIONS (may appear before the tag)
@@ -23,6 +25,7 @@
 #   --continue             Pass --continue to Claude (resume last conversation)
 #   --shell                Drop to bash inside the container
 #   --attach               Exec a bash shell in a running claude-docker container
+#   --agent AGENT          Which agent to launch: claude (default), codex, codex-muse
 #   --no-remote            Disable remote control (enabled by default)
 #   --list                 List existing research session folders
 #   --help                 Show this message
@@ -35,6 +38,7 @@
 #   COLIMA_MEMORY          Colima VM memory in GB (default: auto — 16 if host
 #                          has ≤24GB RAM, otherwise 32)
 #   EXTRA_APT_PACKAGES     Extra apt packages baked into the image at build time
+#   META_API_KEY           Meta Model API key for --agent codex-muse
 #
 # LOCAL CONFIG
 #   claude-docker.local.conf  (gitignored, sourced if present) — shell file that
@@ -89,7 +93,8 @@ OPTIONS
   --continue              Resume the last Claude conversation in that dir
   --shell                 Drop to bash instead of launching Claude
   --attach [PATTERN]      Shell into a running container (picker if several)
-  --login                 Run 'claude login' (token saved in data/ dir)
+  --agent AGENT           Agent to launch: claude (default), codex, codex-muse
+  --login                 Log in the chosen agent (token saved in data/ dir)
   --no-remote             Disable remote control (enabled by default)
   --help                  Show this help
 
@@ -99,6 +104,7 @@ ENVIRONMENT
   COLIMA_PROFILE          Colima profile on macOS (default: claude)
   COLIMA_MEMORY           Colima VM memory in GB (default: auto by host RAM)
   EXTRA_APT_PACKAGES      Extra apt packages baked into the image
+  META_API_KEY            Meta Model API key for --agent codex-muse
 
 LOCAL CONFIG
   claude-docker.local.conf (gitignored) is sourced if present and may
@@ -113,6 +119,8 @@ EXAMPLES
   $(basename "$0") --skip-permissions graph-coloring
   $(basename "$0") --shell --cwd               # debug shell in current dir
   $(basename "$0") --attach                    # shell into the running session
+  $(basename "$0") --agent codex graph-coloring    # OpenAI Codex instead of Claude
+  $(basename "$0") --agent codex-muse --cwd        # Codex backed by Muse Spark
 EOF
 }
 
@@ -179,8 +187,10 @@ check_prerequisites() {
         exit 1
     fi
 
-    # Ensure local data directory exists for auth persistence
-    mkdir -p "${DATA_DIR}/claude-config"
+    # Ensure local data directories exist for auth persistence
+    mkdir -p "${DATA_DIR}/claude-config" \
+             "${DATA_DIR}/codex-config" \
+             "${DATA_DIR}/codex-muse-config"
     # claude.json must be a file, not a directory — create if missing
     [[ -f "${DATA_DIR}/claude.json" ]] || echo '{}' > "${DATA_DIR}/claude.json"
 }
@@ -367,13 +377,37 @@ run_login() {
     log "Login complete. Tokens persisted in volume."
 }
 
+run_codex_login() {
+    header "OpenAI Codex Login"
+    log "Token will be saved in: ${DATA_DIR}/codex-config/"
+    docker run --rm -it \
+        --hostname "claude-docker" \
+        --volume "${DATA_DIR}/codex-config:/home/claude/.codex" \
+        "$IMAGE_NAME" codex login
+    log "Login complete. Tokens persisted in volume."
+}
+
 # ── Check if logged in ───────────────────────────────────────────────────────
 check_login() {
-    # Check if local data dir has credentials; prompt to login if not
-    if [[ ! -f "${DATA_DIR}/claude-config/.credentials.json" ]]; then
-        warn "No Claude login found. Running login first..."
-        run_login
-    fi
+    case "$AGENT" in
+        claude)
+            if [[ ! -f "${DATA_DIR}/claude-config/.credentials.json" ]]; then
+                warn "No Claude login found. Running login first..."
+                run_login
+            fi ;;
+        codex)
+            if [[ ! -f "${DATA_DIR}/codex-config/auth.json" ]]; then
+                warn "No Codex login found. Running login first..."
+                run_codex_login
+            fi ;;
+        codex-muse)
+            if [[ -z "${META_API_KEY:-}" ]]; then
+                error "codex-muse needs META_API_KEY (Meta Model API key)."
+                echo "  Set it in ${LOCAL_CONF##*/} or the environment, then retry."
+                echo "  Get a key: https://dev.meta.ai/"
+                exit 1
+            fi ;;
+    esac
 }
 
 # ── GPU detection ─────────────────────────────────────────────────────────
@@ -484,21 +518,55 @@ run_container() {
         done
     fi
 
-    # Build the claude invocation
+    # Agent-specific config volume mounted at ~/.codex. Each Codex flavor gets
+    # its own dir so the OpenAI login and the Muse Spark provider config never
+    # clobber each other.
+    case "$AGENT" in
+        codex)
+            docker_args+=("--volume" "${DATA_DIR}/codex-config:/home/claude/.codex")
+            ;;
+        codex-muse)
+            # Regenerate the Muse Spark provider config each run (managed file).
+            mkdir -p "${DATA_DIR}/codex-muse-config"
+            cat > "${DATA_DIR}/codex-muse-config/config.toml" <<'TOML'
+# Managed by claude-docker.sh — regenerated on every codex-muse launch.
+model = "muse-spark-1.2"
+model_provider = "meta"
+
+[model_providers.meta]
+name = "Meta Muse Spark"
+base_url = "https://api.meta.ai/v1"
+env_key = "META_API_KEY"
+wire_api = "responses"
+TOML
+            docker_args+=("--volume" "${DATA_DIR}/codex-muse-config:/home/claude/.codex")
+            docker_args+=("--env" "META_API_KEY=${META_API_KEY:-}")
+            ;;
+    esac
+
+    # Build the claude invocation (used only for the claude agent)
     local claude_cmd="claude"
     [[ "$SKIP_PERMISSIONS" == true ]] && claude_cmd+=" --dangerously-skip-permissions"
     [[ "$CONTINUE_SESSION" == true ]] && claude_cmd+=" --continue"
     [[ "$REMOTE_CONTROL" == true ]] && claude_cmd+=" --remote-control"
 
-    # Inner command
-    local inner_cmd
-    if [[ "$DROP_TO_SHELL" == true ]]; then
-        inner_cmd="bash"
-    else
-        inner_cmd="$claude_cmd"
-    fi
+    # Build the codex invocation. --continue/--remote-control are Claude-only
+    # and don't apply here; --skip-permissions maps to Codex's bypass flag.
+    local codex_cmd="codex"
+    [[ "$SKIP_PERMISSIONS" == true ]] && \
+        codex_cmd+=" --dangerously-bypass-approvals-and-sandbox"
 
-    header "Claude Code"
+    # Inner command + banner label per agent
+    local inner_cmd agent_label
+    case "$AGENT" in
+        codex)      inner_cmd="$codex_cmd"; agent_label="OpenAI Codex" ;;
+        codex-muse) inner_cmd="$codex_cmd"; agent_label="OpenAI Codex + Muse Spark" ;;
+        *)          inner_cmd="$claude_cmd"; agent_label="Claude Code" ;;
+    esac
+    [[ "$DROP_TO_SHELL" == true ]] && inner_cmd="bash"
+
+    header "$agent_label"
+    log "Agent     : ${AGENT}"
     log "Session   : ${work_dir}"
     log "Mounted   : /work"
     log "Image     : ${IMAGE_NAME}"
@@ -518,6 +586,7 @@ main() {
     ATTACH=false
     DO_LOGIN=false
     REMOTE_CONTROL=true
+    AGENT="claude"
     POSITIONAL=""
 
     while [[ $# -gt 0 ]]; do
@@ -530,6 +599,9 @@ main() {
             --continue)          CONTINUE_SESSION=true; shift ;;
             --shell)             DROP_TO_SHELL=true; shift ;;
             --attach)            ATTACH=true; shift ;;
+            --agent)
+                [[ $# -ge 2 ]] || { error "--agent needs a value (claude, codex, codex-muse)"; exit 1; }
+                AGENT="$2"; shift 2 ;;
             --login)             DO_LOGIN=true; shift ;;
             --no-remote)         REMOTE_CONTROL=false; shift ;;
             --cwd|--current-dir) POSITIONAL="--cwd"; shift ;;
@@ -545,6 +617,11 @@ main() {
         esac
     done
 
+    case "$AGENT" in
+        claude|codex|codex-muse) ;;
+        *) error "Unknown agent: '$AGENT' (choose claude, codex, or codex-muse)"; exit 1 ;;
+    esac
+
     check_prerequisites
 
     if [[ "$ATTACH" == true ]]; then
@@ -557,7 +634,11 @@ main() {
     fi
 
     if [[ "$DO_LOGIN" == true ]]; then
-        run_login
+        case "$AGENT" in
+            claude)     run_login ;;
+            codex)      run_codex_login ;;
+            codex-muse) error "codex-muse authenticates with META_API_KEY — no login step needed."; exit 1 ;;
+        esac
         exit 0
     fi
 
