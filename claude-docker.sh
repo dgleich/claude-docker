@@ -380,10 +380,12 @@ run_login() {
 run_codex_login() {
     header "OpenAI Codex Login"
     log "Token will be saved in: ${DATA_DIR}/codex-config/"
+    # --device-auth: the container has no local browser, so use the device-code
+    # flow (prints a URL + code to open on the host) instead of a localhost callback.
     docker run --rm -it \
         --hostname "claude-docker" \
         --volume "${DATA_DIR}/codex-config:/home/claude/.codex" \
-        "$IMAGE_NAME" codex login
+        "$IMAGE_NAME" codex login --device-auth
     log "Login complete. Tokens persisted in volume."
 }
 
