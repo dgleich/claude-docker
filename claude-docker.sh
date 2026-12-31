@@ -14,6 +14,9 @@
 #   claude-docker.sh --attach [PATTERN]  # shell into an already-running container
 #   claude-docker.sh --agent codex TAG   # run OpenAI Codex instead of Claude
 #   claude-docker.sh --agent codex-muse  # run Codex backed by Meta Muse Spark
+#   claude-docker.sh --agent opencode    # open-source harness on a local LLM
+#                                        # (also: pi, omp, qwen, goose, aider,
+#                                        #  codex-local — see LOCAL_LLM_* below)
 #   claude-docker.sh --login             # authenticate the chosen agent (persisted)
 #   claude-docker.sh --skip-permissions my-project
 #
@@ -25,7 +28,9 @@
 #   --continue             Pass --continue to Claude (resume last conversation)
 #   --shell                Drop to bash inside the container
 #   --attach               Exec a bash shell in a running claude-docker container
-#   --agent AGENT          Which agent to launch: claude (default), codex, codex-muse
+#   --agent AGENT          Which agent to launch: claude (default), codex,
+#                          codex-muse, or a local-LLM harness: codex-local,
+#                          opencode, pi, omp, qwen, goose, aider
 #   --no-remote            Disable remote control (enabled by default)
 #   --list                 List existing research session folders
 #   --help                 Show this message
@@ -39,6 +44,16 @@
 #                          has ≤24GB RAM, otherwise 32)
 #   EXTRA_APT_PACKAGES     Extra apt packages baked into the image at build time
 #   META_API_KEY           Meta Model API key for --agent codex-muse
+#   CLAUDE_MACHINE_NAME    Name for this machine's data/claude.<name>.json
+#                          (default: LocalHostName on macOS, else hostname -s)
+#   LOCAL_LLM_URL          OpenAI-compatible base URL (ending in /v1) for the
+#                          local-LLM agents (default:
+#                          http://host.docker.internal:11434/v1 — the Mac host)
+#   LOCAL_LLM_MODEL        Model id (default: first id from \$LOCAL_LLM_URL/models)
+#   LOCAL_LLM_API_KEY      API key sent to the server (default: "local")
+#   LOCAL_LLM_CONTEXT      Model context window in tokens (optional)
+#   LOCAL_LLM_MAX_OUTPUT   Max output tokens for opencode (default: 65536)
+#   CODEX_LOCAL_URL        Responses-API URL for codex-local (default: LOCAL_LLM_URL)
 #
 # LOCAL CONFIG
 #   claude-docker.local.conf  (gitignored, sourced if present) — shell file that
@@ -62,8 +77,28 @@ if [[ -f "$LOCAL_CONF" ]]; then
 fi
 
 RESEARCH_BASE="${CLAUDE_RESEARCH_BASE:-${HOME}/claude-research}"
+
+# Per-machine ~/.claude.json: it holds machine IDs and is rewritten constantly,
+# so sharing one copy via Dropbox/sync produces conflicted copies. Login
+# credentials live in claude-config/ and stay shared.
+MACHINE_NAME="${CLAUDE_MACHINE_NAME:-$(scutil --get LocalHostName 2>/dev/null || hostname -s)}"
+MACHINE_NAME="$(tr -c 'a-zA-Z0-9._-' '-' <<<"$MACHINE_NAME" | sed 's/-*$//')"
+CLAUDE_JSON="${DATA_DIR}/claude.${MACHINE_NAME}.json"
 COLIMA_PROFILE="${COLIMA_PROFILE:-claude}"
 IS_MACOS=$([[ "$(uname -s)" == "Darwin" ]] && echo true || echo false)
+
+# Open-source harnesses that talk to an OpenAI-compatible local LLM server.
+LOCAL_AGENTS="codex-local opencode pi omp qwen goose aider"
+ALL_AGENTS="claude codex codex-muse ${LOCAL_AGENTS}"
+LOCAL_LLM_URL="${LOCAL_LLM_URL:-http://host.docker.internal:11434/v1}"
+LOCAL_LLM_URL="${LOCAL_LLM_URL%/}"
+LOCAL_LLM_API_KEY="${LOCAL_LLM_API_KEY:-local}"
+LOCAL_LLM_CONTEXT="${LOCAL_LLM_CONTEXT:-}"          # context window (tokens), optional
+LOCAL_LLM_MAX_OUTPUT="${LOCAL_LLM_MAX_OUTPUT:-65536}" # max output tokens (opencode)
+# codex-local needs a Responses API; it may live elsewhere (e.g. a translating proxy).
+CODEX_LOCAL_URL="${CODEX_LOCAL_URL:-$LOCAL_LLM_URL}"
+CODEX_LOCAL_URL="${CODEX_LOCAL_URL%/}"
+is_local_agent() { [[ " ${LOCAL_AGENTS} " == *" $1 "* ]]; }
 
 # ── Colors ────────────────────────────────────────────────────────────────────
 RED='\033[0;31m'; GREEN='\033[0;32m'; YELLOW='\033[1;33m'
@@ -93,7 +128,9 @@ OPTIONS
   --continue              Resume the last Claude conversation in that dir
   --shell                 Drop to bash instead of launching Claude
   --attach [PATTERN]      Shell into a running container (picker if several)
-  --agent AGENT           Agent to launch: claude (default), codex, codex-muse
+  --agent AGENT           Agent to launch: claude (default), codex, codex-muse,
+                          or a local-LLM harness (uses LOCAL_LLM_URL):
+                          codex-local, opencode, pi, omp, qwen, goose, aider
   --login                 Log in the chosen agent (token saved in data/ dir)
   --no-remote             Disable remote control (enabled by default)
   --help                  Show this help
@@ -105,6 +142,13 @@ ENVIRONMENT
   COLIMA_MEMORY           Colima VM memory in GB (default: auto by host RAM)
   EXTRA_APT_PACKAGES      Extra apt packages baked into the image
   META_API_KEY            Meta Model API key for --agent codex-muse
+  LOCAL_LLM_URL           OpenAI-compatible URL for local-LLM agents
+                          (default: http://host.docker.internal:11434/v1)
+  LOCAL_LLM_MODEL         Model id (default: first one the server lists)
+  LOCAL_LLM_API_KEY       API key for that server (default: "local")
+  LOCAL_LLM_CONTEXT       Model context window in tokens (optional)
+  LOCAL_LLM_MAX_OUTPUT    Max output tokens for opencode (default: 65536)
+  CODEX_LOCAL_URL         Responses-API URL for codex-local (default: LOCAL_LLM_URL)
 
 LOCAL CONFIG
   claude-docker.local.conf (gitignored) is sourced if present and may
@@ -121,6 +165,8 @@ EXAMPLES
   $(basename "$0") --attach                    # shell into the running session
   $(basename "$0") --agent codex graph-coloring    # OpenAI Codex instead of Claude
   $(basename "$0") --agent codex-muse --cwd        # Codex backed by Muse Spark
+  $(basename "$0") --agent opencode --cwd          # opencode on LOCAL_LLM_URL
+  $(basename "$0") --agent aider graph-coloring    # aider on LOCAL_LLM_URL
 EOF
 }
 
@@ -191,8 +237,16 @@ check_prerequisites() {
     mkdir -p "${DATA_DIR}/claude-config" \
              "${DATA_DIR}/codex-config" \
              "${DATA_DIR}/codex-muse-config"
-    # claude.json must be a file, not a directory — create if missing
-    [[ -f "${DATA_DIR}/claude.json" ]] || echo '{}' > "${DATA_DIR}/claude.json"
+    # claude.<machine>.json must be a file, not a directory — create if missing.
+    # Seed from the old shared claude.json (minus its machine IDs) if present.
+    if [[ ! -f "$CLAUDE_JSON" ]]; then
+        if [[ -f "${DATA_DIR}/claude.json" ]] && command -v jq &>/dev/null; then
+            jq 'del(.machineID, .remoteControlMachineId)' "${DATA_DIR}/claude.json" > "$CLAUDE_JSON"
+            log "Created ${CLAUDE_JSON##*/} (seeded from claude.json)"
+        else
+            echo '{}' > "$CLAUDE_JSON"
+        fi
+    fi
 }
 
 # ── Image build ───────────────────────────────────────────────────────────────
@@ -372,7 +426,7 @@ run_login() {
     docker run --rm -it \
         --hostname "claude-docker" \
         --volume "${DATA_DIR}/claude-config:/home/claude/.claude" \
-        --volume "${DATA_DIR}/claude.json:/home/claude/.claude.json" \
+        --volume "${CLAUDE_JSON}:/home/claude/.claude.json" \
         "$IMAGE_NAME" claude login
     log "Login complete. Tokens persisted in volume."
 }
@@ -409,7 +463,32 @@ check_login() {
                 echo "  Get a key: https://dev.meta.ai/"
                 exit 1
             fi ;;
+        *)
+            is_local_agent "$AGENT" && resolve_local_model ;;
     esac
+}
+
+# ── Local LLM server (for the open-source harnesses) ─────────────────────────
+# Query $LOCAL_LLM_URL/models from the host: fails early if the server is down,
+# and picks the first served model when LOCAL_LLM_MODEL is unset.
+# host.docker.internal only resolves inside the container, so probe localhost.
+resolve_local_model() {
+    local probe_url="${LOCAL_LLM_URL/host.docker.internal/localhost}"
+    local models
+    if ! models="$(curl -fsS -m 5 -H "Authorization: Bearer ${LOCAL_LLM_API_KEY}" \
+            "${probe_url}/models" 2>/dev/null)"; then
+        error "Local LLM server not reachable at ${LOCAL_LLM_URL}/models"
+        echo "  Start it, or set LOCAL_LLM_URL in ${LOCAL_CONF##*/} or the environment."
+        exit 1
+    fi
+    if [[ -z "${LOCAL_LLM_MODEL:-}" ]]; then
+        LOCAL_LLM_MODEL="$(grep -o '"id" *: *"[^"]*"' <<<"$models" | head -1 \
+            | sed 's/.*: *"\(.*\)"/\1/' || true)"
+        if [[ -z "$LOCAL_LLM_MODEL" ]]; then
+            error "No models listed at ${LOCAL_LLM_URL}/models; set LOCAL_LLM_MODEL."
+            exit 1
+        fi
+    fi
 }
 
 # ── GPU detection ─────────────────────────────────────────────────────────
@@ -486,7 +565,7 @@ run_container() {
         "--volume" "${work_dir}:/work"
         # Claude auth — bind-mount local data dir so login persists across sessions
         "--volume" "${DATA_DIR}/claude-config:/home/claude/.claude"
-        "--volume" "${DATA_DIR}/claude.json:/home/claude/.claude.json"
+        "--volume" "${CLAUDE_JSON}:/home/claude/.claude.json"
         # Julia depot — persists installed packages across sessions
         "--volume" "claude-code-julia:/home/claude/.julia"
         "--workdir" "/work"
@@ -546,6 +625,10 @@ TOML
             ;;
     esac
 
+    # Open-source harnesses on a local LLM: write their config, set local_cmd.
+    local local_cmd=""
+    is_local_agent "$AGENT" && setup_local_agent
+
     # Build the claude invocation (used only for the claude agent)
     local claude_cmd="claude"
     [[ "$SKIP_PERMISSIONS" == true ]] && claude_cmd+=" --dangerously-skip-permissions"
@@ -563,12 +646,16 @@ TOML
     case "$AGENT" in
         codex)      inner_cmd="$codex_cmd"; agent_label="OpenAI Codex" ;;
         codex-muse) inner_cmd="$codex_cmd"; agent_label="OpenAI Codex + Muse Spark" ;;
-        *)          inner_cmd="$claude_cmd"; agent_label="Claude Code" ;;
+        claude)     inner_cmd="$claude_cmd"; agent_label="Claude Code" ;;
+        *)          inner_cmd="$local_cmd";  agent_label="${AGENT} + local LLM" ;;
     esac
     [[ "$DROP_TO_SHELL" == true ]] && inner_cmd="bash"
 
     header "$agent_label"
     log "Agent     : ${AGENT}"
+    if is_local_agent "$AGENT"; then
+        log "LLM       : ${LOCAL_LLM_MODEL} @ ${LOCAL_LLM_URL}"
+    fi
     log "Session   : ${work_dir}"
     log "Mounted   : /work"
     log "Image     : ${IMAGE_NAME}"
@@ -576,6 +663,162 @@ TOML
     echo ""
 
     docker run "${docker_args[@]}" "$IMAGE_NAME" bash -c "$inner_cmd"
+}
+
+# ── Local-LLM harness setup ──────────────────────────────────────────────────
+# Called from run_container (uses its docker_args). Each harness gets its own
+# persistent dir under data/<agent>-config; the provider config inside it is
+# regenerated on every launch from LOCAL_LLM_URL / LOCAL_LLM_MODEL, everything
+# else (sessions, history, caches) is kept. Sets local_cmd.
+setup_local_agent() {
+    local url="$LOCAL_LLM_URL" model="${LOCAL_LLM_MODEL:-}" key="$LOCAL_LLM_API_KEY"
+    local cfg="${DATA_DIR}/${AGENT}-config"
+    local home="/home/claude"
+    local yolo="$SKIP_PERMISSIONS"
+    mkdir -p "$cfg"
+
+    # host.docker.internal → the host (Colima and Linux both need this mapping)
+    docker_args+=("--add-host" "host.docker.internal:host-gateway")
+    docker_args+=("--env" "LOCAL_LLM_URL=${url}"
+                  "--env" "LOCAL_LLM_MODEL=${model}"
+                  "--env" "LOCAL_LLM_API_KEY=${key}")
+
+    case "$AGENT" in
+        codex-local)
+            cat > "${cfg}/config.toml" <<TOML
+# Managed by claude-docker.sh — regenerated on every codex-local launch.
+model = "${model}"
+model_provider = "local"
+${LOCAL_LLM_CONTEXT:+model_context_window = ${LOCAL_LLM_CONTEXT}}
+
+[model_providers.local]
+name = "Local LLM"
+base_url = "${CODEX_LOCAL_URL}"
+env_key = "LOCAL_LLM_API_KEY"
+wire_api = "responses"
+TOML
+            docker_args+=("--volume" "${cfg}:${home}/.codex")
+            local_cmd="codex"
+            [[ "$yolo" == true ]] && local_cmd+=" --dangerously-bypass-approvals-and-sandbox"
+            [[ "$CONTINUE_SESSION" == true ]] && local_cmd+=" resume --last"
+            ;;
+        opencode)
+            mkdir -p "${cfg}/config" "${cfg}/share" "${cfg}/cache"
+            local perm='"ask"'
+            [[ "$yolo" == true ]] && perm='"allow"'
+            cat > "${cfg}/config/opencode.json" <<JSON
+{
+  "\$schema": "https://opencode.ai/config.json",
+  "model": "local/${model}",
+  "autoupdate": false,
+  "permission": { "edit": ${perm}, "bash": ${perm}, "webfetch": ${perm} },
+  "provider": {
+    "local": {
+      "npm": "@ai-sdk/openai-compatible",
+      "name": "Local LLM",
+      "options": { "baseURL": "${url}", "apiKey": "${key}" },
+      "models": { "${model}": { "name": "${model}", "tool_call": true,
+                     "limit": { "context": ${LOCAL_LLM_CONTEXT:-0}, "output": ${LOCAL_LLM_MAX_OUTPUT} } } }
+    }
+  }
+}
+JSON
+            docker_args+=("--volume" "${cfg}/config:${home}/.config/opencode"
+                          "--volume" "${cfg}/share:${home}/.local/share/opencode"
+                          "--volume" "${cfg}/cache:${home}/.cache/opencode"
+                          # opencode caps output at min(limit.output, this env) — default 32000
+                          "--env" "OPENCODE_EXPERIMENTAL_OUTPUT_TOKEN_MAX=${LOCAL_LLM_MAX_OUTPUT}")
+            local_cmd="opencode"
+            [[ "$CONTINUE_SESSION" == true ]] && local_cmd+=" --continue"
+            ;;
+        pi)
+            mkdir -p "${cfg}/agent"
+            cat > "${cfg}/agent/models.json" <<JSON
+{
+  "providers": {
+    "local": {
+      "baseUrl": "${url}",
+      "api": "openai-completions",
+      "apiKey": "${key}",
+      "compat": { "supportsDeveloperRole": false },
+      "models": [ { "id": "${model}" } ]
+    }
+  }
+}
+JSON
+            docker_args+=("--volume" "${cfg}:${home}/.pi")
+            local_cmd="pi --model 'local/${model}'"
+            [[ "$CONTINUE_SESSION" == true ]] && local_cmd+=" --continue"
+            ;;
+        omp)
+            mkdir -p "${cfg}/agent"
+            cat > "${cfg}/agent/models.yml" <<YAML
+# Managed by claude-docker.sh — regenerated on every omp launch.
+providers:
+  local:
+    baseUrl: "${url}"
+    api: openai-completions
+    apiKey: "${key}"
+    compat:
+      supportsDeveloperRole: false
+    models:
+      - id: "${model}"
+YAML
+            docker_args+=("--volume" "${cfg}:${home}/.omp")
+            local_cmd="omp --model 'local/${model}'"
+            [[ "$CONTINUE_SESSION" == true ]] && local_cmd+=" --continue"
+            ;;
+        qwen)
+            # Auth type must be preselected or qwen opens its login picker.
+            [[ -f "${cfg}/settings.json" ]] || \
+                echo '{ "security": { "auth": { "selectedType": "openai" } } }' \
+                    > "${cfg}/settings.json"
+            docker_args+=("--volume" "${cfg}:${home}/.qwen"
+                          "--env" "OPENAI_BASE_URL=${url}"
+                          "--env" "OPENAI_API_KEY=${key}"
+                          "--env" "OPENAI_MODEL=${model}")
+            local_cmd="qwen"
+            [[ "$yolo" == true ]] && local_cmd+=" --yolo"
+            [[ "$CONTINUE_SESSION" == true ]] && local_cmd+=" --continue"
+            ;;
+        goose)
+            # goose's openai provider wants host and path separately.
+            local host="${url%%/v1*}" path="${url#"${url%%/v1*}"}"
+            path="${path#/}/chat/completions"
+            mkdir -p "${cfg}/config" "${cfg}/share" "${cfg}/state"
+            docker_args+=("--volume" "${cfg}/config:${home}/.config/goose"
+                          "--volume" "${cfg}/share:${home}/.local/share/goose"
+                          "--volume" "${cfg}/state:${home}/.local/state/goose"
+                          "--env" "GOOSE_PROVIDER=openai"
+                          "--env" "GOOSE_MODEL=${model}"
+                          "--env" "OPENAI_HOST=${host}"
+                          "--env" "OPENAI_BASE_PATH=${path}"
+                          "--env" "OPENAI_API_KEY=${key}"
+                          "--env" "GOOSE_DISABLE_KEYRING=1"
+                          "--env" "GOOSE_TELEMETRY_ENABLED=false")
+            if [[ "$yolo" == true ]]; then
+                docker_args+=("--env" "GOOSE_MODE=auto")
+            else
+                docker_args+=("--env" "GOOSE_MODE=approve")
+            fi
+            local_cmd="goose session"
+            [[ "$CONTINUE_SESSION" == true ]] && local_cmd+=" --resume"
+            ;;
+        aider)
+            # aider keeps its history/cache in /work; only ~/.aider is global.
+            docker_args+=("--volume" "${cfg}:${home}/.aider"
+                          "--env" "OPENAI_API_BASE=${url}"
+                          "--env" "OPENAI_API_KEY=${key}"
+                          "--env" "AIDER_MODEL=openai/${model}"
+                          "--env" "AIDER_SHOW_MODEL_WARNINGS=false"
+                          "--env" "AIDER_CHECK_UPDATE=false"
+                          "--env" "AIDER_ANALYTICS_DISABLE=true")
+            local_cmd="aider"
+            [[ "$yolo" == true ]] && local_cmd+=" --yes-always"
+            [[ "$CONTINUE_SESSION" == true ]] && local_cmd+=" --restore-chat-history"
+            ;;
+    esac
+    return 0  # don't let a trailing [[ ]] && … trip set -e
 }
 
 # ── Main ──────────────────────────────────────────────────────────────────────
@@ -602,7 +845,7 @@ main() {
             --shell)             DROP_TO_SHELL=true; shift ;;
             --attach)            ATTACH=true; shift ;;
             --agent)
-                [[ $# -ge 2 ]] || { error "--agent needs a value (claude, codex, codex-muse)"; exit 1; }
+                [[ $# -ge 2 ]] || { error "--agent needs a value (${ALL_AGENTS// /, })"; exit 1; }
                 AGENT="$2"; shift 2 ;;
             --login)             DO_LOGIN=true; shift ;;
             --no-remote)         REMOTE_CONTROL=false; shift ;;
@@ -619,10 +862,10 @@ main() {
         esac
     done
 
-    case "$AGENT" in
-        claude|codex|codex-muse) ;;
-        *) error "Unknown agent: '$AGENT' (choose claude, codex, or codex-muse)"; exit 1 ;;
-    esac
+    if [[ " ${ALL_AGENTS} " != *" ${AGENT} "* ]]; then
+        error "Unknown agent: '$AGENT' (choose: ${ALL_AGENTS// /, })"
+        exit 1
+    fi
 
     check_prerequisites
 
@@ -640,6 +883,7 @@ main() {
             claude)     run_login ;;
             codex)      run_codex_login ;;
             codex-muse) error "codex-muse authenticates with META_API_KEY — no login step needed."; exit 1 ;;
+            *)          error "${AGENT} uses LOCAL_LLM_URL (${LOCAL_LLM_URL}) — no login step needed."; exit 1 ;;
         esac
         exit 0
     fi

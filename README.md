@@ -65,6 +65,36 @@ claude-docker.sh --rebuild
 claude-docker.sh --rebuild --no-cache
 ```
 
+## Open-source harnesses on a local LLM
+
+`--agent` can also launch an open-source coding agent pointed at any
+OpenAI-compatible server (SGLang, vLLM, llama.cpp, LM Studio, Ollama):
+
+| `--agent`     | Harness                                   |
+|---------------|-------------------------------------------|
+| `opencode`    | [opencode](https://opencode.ai)           |
+| `pi`          | pi coding agent (`@mariozechner/pi-coding-agent`) |
+| `omp`         | oh-my-pi, a pi fork (runs on Bun)         |
+| `qwen`        | Qwen Code                                 |
+| `goose`       | Block's goose CLI                         |
+| `aider`       | aider                                     |
+| `codex-local` | OpenAI Codex, but on the local server     |
+
+```bash
+# in claude-docker.local.conf (or the environment)
+LOCAL_LLM_URL="http://192.168.1.50:8080/v1"   # default: http://host.docker.internal:11434/v1
+LOCAL_LLM_MODEL="qwen3.8-27b"                  # default: first model the server lists
+LOCAL_LLM_API_KEY="local"                      # default: "local"
+
+claude-docker.sh --agent opencode my-project
+claude-docker.sh --agent aider --cwd
+```
+
+The server is checked before launch. Each harness keeps its sessions in
+`data/<agent>-config/`; its provider config there is regenerated every launch.
+`--skip-permissions` (on by default) maps to each harness's auto-approve mode,
+and `--continue` to its resume flag.
+
 ## Session directory layout
 
 ```
@@ -104,6 +134,8 @@ claude-docker.sh --login
 | uv        | Fast Python package/version manager        |
 | Python 3  | System Python                              |
 | Git       | Host `.gitconfig` and `~/.ssh` mounted     |
+| Codex, opencode, pi, omp, qwen, goose, aider | Coding agents (see above) |
+| Playwright | Chromium + system libs in `/opt/ms-playwright` (npm CLI on PATH; Python `pip install playwright` of the same version reuses it) |
 
 ## Extra volume mounts
 
@@ -130,6 +162,7 @@ Add these exports to `~/.bashrc` to make them permanent.
 | Your code/notes | In the dated folder on the host |
 | Julia packages | `claude-code-julia` Docker volume |
 | Claude auth tokens | `data/claude-config/` (next to script) |
+| Claude app state (`~/.claude.json`) | `data/claude.<machine>.json`: one per computer, so Dropbox never has to merge it (name via `CLAUDE_MACHINE_NAME`) |
 | Everything else | Ephemeral — gone when container exits |
 
 ## Updating Claude Code
